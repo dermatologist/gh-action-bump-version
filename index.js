@@ -192,9 +192,42 @@ const pkg = getPackageJson();
     }
     console.log('currentBranch:', currentBranch);
 
+
     if (!currentBranch) {
       exitFailure('No branch found');
       return;
+    }
+
+    // If branch is of the form release/x.x.x, bump to that version and exit
+    const releaseBranchMatch = /^release\/(\d+\.\d+\.\d+)$/.exec(currentBranch);
+    if (releaseBranchMatch) {
+      const releaseVersion = releaseBranchMatch[1];
+      console.log(`Branch is a release branch: ${currentBranch}, bumping to version ${releaseVersion}`);
+      try {
+        await runInWorkspace('npm', ['version', '--allow-same-version=true', '--git-tag-version=false', releaseVersion]);
+        let newVersion = parseNpmVersionOutput(execSync(`npm version --git-tag-version=false ${releaseVersion} --silent`).toString());
+        newVersion = `${tagPrefix}${newVersion}${tagSuffix}`;
+        if (process.env['INPUT_SKIP-COMMIT'] !== 'true') {
+          await runInWorkspace('git', ['commit', '-a', '-m', commitMessage.replace(/{{version}}/g, newVersion)]);
+        }
+        if (process.env['INPUT_SKIP-TAG'] !== 'true') {
+          await runInWorkspace('git', ['tag', newVersion]);
+          if (process.env['INPUT_SKIP-PUSH'] !== 'true') {
+            await runInWorkspace('git', ['push', remoteRepo, '--follow-tags']);
+            await runInWorkspace('git', ['push', remoteRepo, '--tags']);
+          }
+        } else {
+          if (process.env['INPUT_SKIP-PUSH'] !== 'true') {
+            await runInWorkspace('git', ['push', remoteRepo]);
+          }
+        }
+        exitSuccess(`Bumped to release branch version ${releaseVersion}`);
+        return;
+      } catch (e) {
+        logError(e);
+        exitFailure('Failed to bump to release branch version');
+        return;
+      }
     }
 
     // disable npm fund message, because that would break the output
@@ -258,7 +291,7 @@ const pkg = getPackageJson();
     if (isSsh) {
       remoteRepo = `git@${githubDomain}:${process.env.GITHUB_REPOSITORY}.git`
     }
-    
+
     if (process.env['INPUT_SKIP-TAG'] !== 'true') {
       await runInWorkspace('git', ['tag', newVersion]);
       if (process.env['INPUT_SKIP-PUSH'] !== 'true') {
