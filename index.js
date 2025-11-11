@@ -204,12 +204,58 @@ const pkg = getPackageJson();
       const releaseVersion = releaseBranchMatch[1];
       console.log(`Branch is a release branch: ${currentBranch}, bumping to version ${releaseVersion}`);
       try {
-        await runInWorkspace('npm', ['version', '--allow-same-version=true', '--git-tag-version=false', releaseVersion]);
-        let newVersion = parseNpmVersionOutput(execSync(`npm version --git-tag-version=false ${releaseVersion} --silent`).toString());
-        newVersion = `${tagPrefix}${newVersion}${tagSuffix}`;
-        if (process.env['INPUT_SKIP-COMMIT'] !== 'true') {
-          await runInWorkspace('git', ['commit', '-a', '-m', commitMessage.replace(/{{version}}/g, newVersion)]);
+        // disable npm fund message, because that would break the output
+        await runInWorkspace('npm', ['config', 'set', 'fund', 'false', '-ws=false', '-iwr']);
+
+        // Ensure we operate on the actual branch
+        if (isPullRequest) {
+          await runInWorkspace('git', ['fetch']);
         }
+        await runInWorkspace('git', ['checkout', currentBranch]);
+
+        // Bump to the exact release version (allow same version to avoid failures)
+        let newVersion = parseNpmVersionOutput(
+          execSync(`npm version --allow-same-version=true --git-tag-version=false ${releaseVersion} --silent`).toString(),
+        );
+        // fix #166 - npm workspaces: take the second line when present
+        newVersion = newVersion.split(/\n/)[1] || newVersion;
+        newVersion = `${tagPrefix}${newVersion}${tagSuffix}`;
+
+        // Expose the tag as output for downstream steps
+        try {
+          await runInWorkspace('sh', ['-c', `echo "newTag=${newVersion}" >> $GITHUB_OUTPUT`]);
+        } catch {
+          console.log(`::set-output name=newTag::${newVersion}`);
+        }
+
+        // Commit the change if not skipped
+        try {
+          if (process.env['INPUT_SKIP-COMMIT'] !== 'true') {
+            if (process.env['INPUT_COMMIT-NO-VERIFY'] === 'true') {
+              await runInWorkspace('git', [
+                'commit',
+                '-a',
+                '--no-verify',
+                '-m',
+                commitMessage.replace(/{{version}}/g, newVersion),
+              ]);
+            } else {
+              await runInWorkspace('git', ['commit', '-a', '-m', commitMessage.replace(/{{version}}/g, newVersion)]);
+            }
+          }
+        } catch (e) {
+          // Likely nothing to commit; tolerate this as in the normal flow
+        }
+
+        // Prepare remote URL for pushing
+        const githubDomain = process.env['INPUT_CUSTOM-GIT-DOMAIN'] || 'github.com';
+        let remoteRepo = `https://${process.env.GITHUB_ACTOR}:${process.env.GITHUB_TOKEN}@${githubDomain}/${process.env.GITHUB_REPOSITORY}.git`;
+        const isSsh = process.env['INPUT_SSH'] === 'true';
+        if (isSsh) {
+          remoteRepo = `git@${githubDomain}:${process.env.GITHUB_REPOSITORY}.git`;
+        }
+
+        // Tag and push according to inputs
         if (process.env['INPUT_SKIP-TAG'] !== 'true') {
           await runInWorkspace('git', ['tag', newVersion]);
           if (process.env['INPUT_SKIP-PUSH'] !== 'true') {
@@ -221,6 +267,7 @@ const pkg = getPackageJson();
             await runInWorkspace('git', ['push', remoteRepo]);
           }
         }
+
         exitSuccess(`Bumped to release branch version ${releaseVersion}`);
         return;
       } catch (e) {
